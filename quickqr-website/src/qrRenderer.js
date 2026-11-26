@@ -48,19 +48,24 @@ export function createQrRenderPlan(qrCode, { size, margin = 2, style = 'square' 
 
   const moduleCount = modules.size + margin * 2;
   const requestedScale = size / moduleCount;
-  const scale = requestedScale < 1
-    ? 4
-    : Math.max(2, requestedScale);
+  // Below 4 px/module, snap up to an integer scale (>= 2) so fractional widths do not distort dense grids.
+  const scale = requestedScale < 4
+    ? Math.max(2, Math.ceil(requestedScale))
+    : requestedScale;
   const outputSize = Math.ceil(moduleCount * scale);
   const geometry = QR_STYLE_GEOMETRY[style];
   const darkModules = [];
+  const reservedData = new Uint8Array(modules.size * modules.size);
   let reservedModuleCount = 0;
 
   for (let row = 0; row < modules.size; row += 1) {
     for (let column = 0; column < modules.size; column += 1) {
       const index = row * modules.size + column;
       const reserved = modules.isReserved(row, column);
-      if (reserved) reservedModuleCount += 1;
+      if (reserved) {
+        reservedModuleCount += 1;
+        reservedData[index] = 1;
+      }
       if (!modules.data[index]) continue;
 
       darkModules.push({
@@ -80,6 +85,7 @@ export function createQrRenderPlan(qrCode, { size, margin = 2, style = 'square' 
     outputSize,
     scale: outputSize / moduleCount,
     reservedModuleCount,
+    reservedData,
     darkModules,
   };
 }
@@ -109,32 +115,42 @@ function drawRoundedModule(context, module) {
   context.beginPath();
   context.moveTo(x + radius, y);
   context.lineTo(x + width - radius, y);
-  context.quadraticCurveTo(x + width, y, x + width, y + radius);
+  context.arcTo(x + width, y, x + width, y + radius, radius);
   context.lineTo(x + width, y + width - radius);
-  context.quadraticCurveTo(x + width, y + width, x + width - radius, y + width);
+  context.arcTo(x + width, y + width, x + width - radius, y + width, radius);
   context.lineTo(x + radius, y + width);
-  context.quadraticCurveTo(x, y + width, x, y + width - radius);
+  context.arcTo(x, y + width, x, y + width - radius, radius);
   context.lineTo(x, y + radius);
-  context.quadraticCurveTo(x, y, x + radius, y);
+  context.arcTo(x, y, x + radius, y, radius);
   context.closePath();
   context.fill();
 }
 
-function drawChamferedModule(context, module) {
+function getChamferedPoints(module) {
   const x = module.x + module.inset;
   const y = module.y + module.inset;
-  const end = 1 - module.inset;
+  const endX = module.x + 1 - module.inset;
+  const endY = module.y + 1 - module.inset;
   const cut = module.cut;
+  return [
+    [x + cut, y],
+    [endX - cut, y],
+    [endX, y + cut],
+    [endX, endY - cut],
+    [endX - cut, endY],
+    [x + cut, endY],
+    [x, endY - cut],
+    [x, y + cut],
+  ];
+}
 
+function drawChamferedModule(context, module) {
+  const points = getChamferedPoints(module);
   context.beginPath();
-  context.moveTo(x + cut, y);
-  context.lineTo(end - cut, y);
-  context.lineTo(end, y + cut);
-  context.lineTo(end, end - cut);
-  context.lineTo(end - cut, end);
-  context.lineTo(x + cut, end);
-  context.lineTo(x, end - cut);
-  context.lineTo(x, y + cut);
+  context.moveTo(points[0][0], points[0][1]);
+  for (let index = 1; index < points.length; index += 1) {
+    context.lineTo(points[index][0], points[index][1]);
+  }
   context.closePath();
   context.fill();
 }
@@ -186,20 +202,9 @@ function moduleSvg(module, foreground) {
     return `<rect x="${module.x + module.inset}" y="${module.y + module.inset}" width="${width}" height="${width}" rx="${module.radius}" fill="${foreground}"/>`;
   }
   if (module.shape === 'chamfered') {
-    const x = module.x + module.inset;
-    const y = module.y + module.inset;
-    const end = 1 - module.inset;
-    const cut = module.cut;
-    const points = [
-      [x + cut, y],
-      [end - cut, y],
-      [end, y + cut],
-      [end, end - cut],
-      [end - cut, end],
-      [x + cut, end],
-      [x, end - cut],
-      [x, y + cut],
-    ].map(([pointX, pointY]) => `${pointX},${pointY}`).join(' ');
+    const points = getChamferedPoints(module)
+      .map(([pointX, pointY]) => `${pointX},${pointY}`)
+      .join(' ');
     return `<polygon points="${points}" fill="${foreground}"/>`;
   }
   return `<rect x="${module.x}" y="${module.y}" width="1" height="1" fill="${foreground}"/>`;

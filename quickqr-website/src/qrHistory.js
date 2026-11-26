@@ -26,20 +26,36 @@ const QR_SIZES = new Set([128, 256, 320, 512, 1024]);
 const COLOR_PATTERN = /^#[\da-f]{6}$/i;
 const LOGO_DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[\da-z+/]+=*$/i;
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidHistoryValues(values) {
+  if (!isPlainObject(values)) return false;
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) continue;
+    if (key === 'hidden') {
+      if (value !== false) return false;
+      continue;
+    }
+    if (key === 'ssid' || key === 'password') {
+      if (value !== '') return false;
+      continue;
+    }
+    if (typeof value !== 'string') return false;
+  }
+  return true;
+}
+
 function isHistoryEntry(entry) {
   return Boolean(
-    entry
+    isPlainObject(entry)
     && typeof entry.id === 'string'
     && entry.id
     && QR_TYPES.has(entry.type)
-    && entry.values
-    && typeof entry.values === 'object'
-    && !Array.isArray(entry.values)
-    && !entry.values.ssid
-    && !entry.values.password
-    && entry.values.hidden !== true
+    && isValidHistoryValues(entry.values)
     && typeof entry.payload === 'string'
-    && entry.settings
+    && isPlainObject(entry.settings)
     && QR_SIZES.has(entry.settings.size)
     && COLOR_PATTERN.test(entry.settings.foreground)
     && COLOR_PATTERN.test(entry.settings.background)
@@ -93,8 +109,9 @@ export function readQrHistory(storage) {
       return { entries: [], error: true };
     }
 
-    const entries = stored.entries.filter(isHistoryEntry).slice(0, MAX_QR_HISTORY_ENTRIES);
-    return { entries, error: entries.length !== stored.entries.length };
+    const validEntries = stored.entries.filter(isHistoryEntry);
+    const entries = validEntries.slice(0, MAX_QR_HISTORY_ENTRIES);
+    return { entries, error: validEntries.length !== stored.entries.length };
   } catch {
     return { entries: [], error: true };
   }
@@ -110,6 +127,14 @@ export function writeQrHistory(entries, storage) {
   } catch {
     return false;
   }
+}
+
+export function persistQrHistory(currentEntries, nextEntries, storage) {
+  const candidate = nextEntries.slice(0, MAX_QR_HISTORY_ENTRIES);
+  if (writeQrHistory(candidate, storage)) {
+    return { entries: candidate, saved: true };
+  }
+  return { entries: currentEntries, saved: false };
 }
 
 export function createQrHistoryEntry({ type, values, payload, settings }) {
@@ -141,7 +166,14 @@ export function addQrHistoryEntry(entries, entry) {
 
 export function getQrHistoryEntry(entries, id) {
   const entry = entries.find((candidate) => candidate.id === id);
-  return entry ? {
+  if (!entry) return null;
+
+  const logoDataUrl = typeof entry.settings.logoDataUrl === 'string' ? entry.settings.logoDataUrl : '';
+  const logoEnabled = typeof entry.settings.logoEnabled === 'boolean'
+    ? entry.settings.logoEnabled && Boolean(logoDataUrl)
+    : Boolean(logoDataUrl);
+
+  return {
     ...entry,
     values: { ...entry.values },
     settings: {
@@ -150,11 +182,13 @@ export function getQrHistoryEntry(entries, id) {
       qrStyle: entry.settings.qrStyle ?? 'square',
       transparentBackground: entry.settings.transparentBackground ?? false,
       quietZone: entry.settings.quietZone ?? MIN_QR_QUIET_ZONE_MODULES,
+      logoDataUrl,
+      logoEnabled,
       logoSize: entry.settings.logoSize ?? DEFAULT_LOGO_SIZE_PERCENT,
       logoPosition: entry.settings.logoPosition ?? DEFAULT_LOGO_POSITION,
       logoPadding: entry.settings.logoPadding ?? DEFAULT_LOGO_PADDING_PERCENT,
     },
-  } : null;
+  };
 }
 
 export function removeQrHistoryEntry(entries, id) {

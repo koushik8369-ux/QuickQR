@@ -23,20 +23,29 @@ export function inferQrColorThemeId(foreground, background) {
 
 export function isQrColorThemeCompatible(themeId, foreground, background) {
   if (themeId === undefined || themeId === CUSTOM_QR_THEME_ID) return true;
+  if (typeof themeId !== 'string' || !themeId) return false;
   const theme = getQrColorTheme(themeId);
+  if (!theme) return true;
   return Boolean(
-    theme
-    && theme.foreground.toLowerCase() === foreground.toLowerCase()
+    theme.foreground.toLowerCase() === foreground.toLowerCase()
     && theme.background.toLowerCase() === background.toLowerCase(),
   );
 }
 
 export function getQrColorThemeId(settings) {
   if (settings.colorTheme === CUSTOM_QR_THEME_ID) return CUSTOM_QR_THEME_ID;
-  if (isQrColorThemeCompatible(settings.colorTheme, settings.foreground, settings.background)) {
-    return settings.colorTheme ?? inferQrColorThemeId(settings.foreground, settings.background);
+  if (settings.colorTheme === undefined) {
+    return inferQrColorThemeId(settings.foreground, settings.background);
   }
-  return inferQrColorThemeId(settings.foreground, settings.background);
+  const theme = getQrColorTheme(settings.colorTheme);
+  if (
+    theme
+    && theme.foreground.toLowerCase() === settings.foreground.toLowerCase()
+    && theme.background.toLowerCase() === settings.background.toLowerCase()
+  ) {
+    return settings.colorTheme;
+  }
+  return CUSTOM_QR_THEME_ID;
 }
 
 export function applyQrColorTheme(settings, themeId) {

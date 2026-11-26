@@ -7,33 +7,40 @@ import {
   createQrHistoryEntry,
   getQrHistoryEntry,
   MAX_QR_HISTORY_ENTRIES,
+  persistQrHistory,
   QR_HISTORY_STORAGE_KEY,
   readQrHistory,
   removeQrHistoryEntry,
   writeQrHistory,
 } from './qrHistory.js';
 import {
+  applyLogoToPng,
+  applyLogoToSvg,
+  createHistoryLogoDataUrl,
+  createLogoGeometry,
   DEFAULT_LOGO_PADDING_PERCENT,
   DEFAULT_LOGO_POSITION,
   DEFAULT_LOGO_SIZE_PERCENT,
+  getQrGenerationErrorMessage,
   LOGO_POSITION_OPTIONS,
   LogoFinderOverlapError,
-  MAX_LOGO_PADDING_PERCENT,
-  applyLogoToSvg,
-  applyLogoToPng,
-  createLogoGeometry,
   MAX_LOGO_FILE_SIZE,
+  MAX_LOGO_PADDING_PERCENT,
   MAX_LOGO_SIZE_PERCENT,
   MIN_LOGO_PADDING_PERCENT,
   MIN_LOGO_SIZE_PERCENT,
+  prepareSettingsForHistory,
+  readLogoFile,
   validateLogoFile,
 } from './qrLogo.js';
 import {
   applyManualQrColor,
   applyQrColorTheme,
   CUSTOM_QR_THEME_ID,
+  getQrColorThemeId,
   hasScannableQrContrast,
   inferQrColorThemeId,
+  isQrColorThemeCompatible,
   QR_COLOR_THEMES,
 } from './qrThemes.js';
 import {
@@ -44,6 +51,7 @@ import {
   MAX_QR_QUIET_ZONE_MODULES,
   MIN_QR_QUIET_ZONE_MODULES,
   QR_STYLE_IDS,
+  renderQrPlanToCanvas,
   renderQrPlanToSvg,
 } from './qrRenderer.js';
 
@@ -134,7 +142,7 @@ test('generates PNG and SVG exports with each theme and preserves the white logo
     assert.ok(svg.toLowerCase().includes(`stroke="${theme.foreground.toLowerCase()}"`));
     assert.match(svg, /<\/svg>\s*$/);
 
-    const logoPlan = createQrRenderPlan(createQrMatrix('Theme export', 'H'), { size: 512, margin: 2 });
+    const logoPlan = createQrRenderPlan(createQrMatrix('Theme export verification', 'H'), { size: 512, margin: 2 });
     const logoGeometry = createLogoGeometry(logoPlan, { logoSize: 20 });
     const customSvg = renderQrPlanToSvg(logoPlan, theme.foreground, theme.background);
     const logoSvg = applyLogoToSvg(customSvg, 'data:image/png;base64,AAAA', logoGeometry);
@@ -251,7 +259,7 @@ test('keeps canvas drawing operations consistent with SVG module geometry for ev
         beginPath() {},
         moveTo() {},
         lineTo() { operations.lineSegments += 1; },
-        quadraticCurveTo() { operations.roundedSegments += 1; },
+        arcTo() { operations.roundedSegments += 1; },
         closePath() {},
         arc() { operations.circles += 1; },
         fill() {},
@@ -306,7 +314,7 @@ test('rejects invalid transparent-background renderer options', () => {
     beginPath() {},
     moveTo() {},
     lineTo() {},
-    quadraticCurveTo() {},
+    arcTo() {},
     closePath() {},
     arc() {},
     fill() {},
@@ -359,8 +367,8 @@ test('applies the existing PNG logo composition to a custom-rendered image', asy
     for (const { id: logoPosition } of LOGO_POSITION_OPTIONS) {
       const geometry = createLogoGeometry(plan, {
         logoPosition,
-        logoSize: DEFAULT_LOGO_SIZE_PERCENT,
-        logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+        logoSize: MIN_LOGO_SIZE_PERCENT,
+        logoPadding: MIN_LOGO_PADDING_PERCENT,
       });
       const result = await applyLogoToPng(
         'data:image/png;base64,QR',
@@ -439,8 +447,8 @@ test('validates supported logo image files, size limits, and percentage bounds',
 test('embeds a centered logo and white padding in a valid SVG', async () => {
   const logo = 'data:image/png;base64,AAAA';
   const qrSvg = await QRCode.toString('Logo QR', { type: 'svg', width: 512, errorCorrectionLevel: 'H' });
-  const plan = createQrRenderPlan(createQrMatrix('Logo QR', 'H'), { size: 512 });
-  const geometry = createLogoGeometry(plan, { logoSize: 20 });
+  const plan = createQrRenderPlan(createQrMatrix('Logo QR placement check', 'H'), { size: 512 });
+  const geometry = createLogoGeometry(plan, { logoSize: 18 });
   const rendererSvg = renderQrPlanToSvg(plan, '#111111', '#ffffff');
   const svgWithLogo = applyLogoToSvg(rendererSvg, logo, geometry);
   assert.match(svgWithLogo, /data-quickqr-logo="true"/);
@@ -466,7 +474,7 @@ test('embeds a centered logo and white padding in a valid SVG', async () => {
 });
 
 test('positions logos across every style, theme, and background mode with matching PNG/SVG geometry', async () => {
-  const matrix = createQrMatrix('Advanced logo positioning '.repeat(16), 'H');
+  const matrix = createQrMatrix('https://example.com/qr-logo-test', 'H');
   const originalImage = globalThis.Image;
   const originalDocument = globalThis.document;
   const canvasCaptures = [];
@@ -520,8 +528,8 @@ test('positions logos across every style, theme, and background mode with matchi
           for (const { id: logoPosition } of LOGO_POSITION_OPTIONS) {
             const geometry = createLogoGeometry(plan, {
               logoPosition,
-              logoSize: DEFAULT_LOGO_SIZE_PERCENT,
-              logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+              logoSize: MIN_LOGO_SIZE_PERCENT,
+              logoPadding: MIN_LOGO_PADDING_PERCENT,
             });
             const svgWithLogo = applyLogoToSvg(svg, 'data:image/png;base64,AAAA', geometry);
             assert.ok(svgWithLogo.includes(
@@ -856,4 +864,520 @@ test('handles malformed and unavailable localStorage without throwing', () => {
   assert.equal(writeQrHistory([], {
     setItem() { throw new Error('storage unavailable'); },
   }), false);
+});
+
+test('keeps dense and normal QR export dimensions monotonic while preserving minimum 2px modules', () => {
+  const sizes = [128, 256, 320, 512, 1024];
+  for (const payload of ['QuickQR', 'https://example.com/' + 'dense-segment/'.repeat(70)]) {
+    const matrix = createQrMatrix(payload, 'M');
+    let previousOutputSize = 0;
+    for (const size of sizes) {
+      const plan = createQrRenderPlan(matrix, { size, margin: 2, style: 'square' });
+      assert.ok(plan.scale >= 2, `scale=${plan.scale} for size=${size}`);
+      assert.ok(plan.outputSize >= size, `outputSize=${plan.outputSize} < size=${size}`);
+      assert.ok(
+        plan.outputSize >= previousOutputSize,
+        `outputSize shrank from ${previousOutputSize} to ${plan.outputSize} at size=${size}`,
+      );
+      previousOutputSize = plan.outputSize;
+    }
+  }
+});
+
+test('selects integer module scale >= 4px or clean integer upscaling for dense Version 20 payloads across quiet zones', () => {
+  const densePayload = 'https://example.com/' + 'qr-segment/'.repeat(55);
+  const matrix = createQrMatrix(densePayload, 'M');
+  assert.equal(matrix.modules.size, 97);
+
+  for (const margin of [MIN_QR_QUIET_ZONE_MODULES, 4, MAX_QR_QUIET_ZONE_MODULES]) {
+    let previousOutputSize = 0;
+    for (const size of [320, 512, 1024]) {
+      const plan = createQrRenderPlan(matrix, { size, margin, style: 'square' });
+      assert.ok(plan.scale >= 3, `expected dense scale >= 3, got ${plan.scale}`);
+      assert.ok(plan.outputSize >= size);
+      if (size === 320) {
+        assert.equal(Number.isInteger(plan.scale), true, `expected integer scale at 320px, got ${plan.scale}`);
+        assert.ok(plan.outputSize > 320, `expected dense 320px export to upscale cleanly, got ${plan.outputSize}`);
+      }
+      assert.ok(plan.outputSize >= previousOutputSize);
+      previousOutputSize = plan.outputSize;
+    }
+  }
+});
+
+test('protects timing, format, alignment, and finder patterns across QR versions and logo positions without resizing', () => {
+  // Version 1 (21x21): default logo overlaps finder/format/separator for all positions.
+  const v1Plan = createQrRenderPlan(createQrMatrix('QuickQR', 'H'), { size: 512, margin: 2 });
+  assert.equal(v1Plan.moduleSize, 21);
+  for (const { id: logoPosition } of LOGO_POSITION_OPTIONS) {
+    assert.throws(
+      () => createLogoGeometry(v1Plan, {
+        logoPosition,
+        logoSize: DEFAULT_LOGO_SIZE_PERCENT,
+        logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+      }),
+      LogoFinderOverlapError,
+    );
+  }
+
+  // Version 4 (33x33): 12%/8% fits all 3 positions; 18%/16% top hits timing pattern without silently shrinking.
+  const v4Plan = createQrRenderPlan(createQrMatrix('https://quickqr.example/v3-test', 'H'), { size: 512, margin: 2 });
+  assert.equal(v4Plan.moduleSize, 33);
+  for (const { id: logoPosition } of LOGO_POSITION_OPTIONS) {
+    const geometry = createLogoGeometry(v4Plan, {
+      logoPosition,
+      logoSize: MIN_LOGO_SIZE_PERCENT,
+      logoPadding: MIN_LOGO_PADDING_PERCENT,
+    });
+    assert.equal(geometry.logoSize, MIN_LOGO_SIZE_PERCENT);
+    assert.equal(geometry.logoPadding, MIN_LOGO_PADDING_PERCENT);
+    assert.equal(geometry.logoPosition, logoPosition);
+  }
+  assert.throws(
+    () => createLogoGeometry(v4Plan, {
+      logoPosition: 'top',
+      logoSize: DEFAULT_LOGO_SIZE_PERCENT,
+      logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+    }),
+    /timing pattern/i,
+  );
+  const v4Center = createLogoGeometry(v4Plan, {
+    logoPosition: 'center',
+    logoSize: DEFAULT_LOGO_SIZE_PERCENT,
+    logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+  });
+  assert.equal(v4Center.logoPosition, 'center');
+
+  // Version 8 (49x49): center/top/bottom collide with alignment/timing patterns and reject clearly.
+  const v8Plan = createQrRenderPlan(createQrMatrix('a'.repeat(65), 'H'), { size: 512, margin: 2 });
+  assert.equal(v8Plan.moduleSize, 49);
+  for (const { id: logoPosition } of LOGO_POSITION_OPTIONS) {
+    assert.throws(
+      () => createLogoGeometry(v8Plan, {
+        logoPosition,
+        logoSize: MIN_LOGO_SIZE_PERCENT,
+        logoPadding: MIN_LOGO_PADDING_PERCENT,
+      }),
+      (err) => err instanceof LogoFinderOverlapError && /alignment|timing/i.test(err.message),
+    );
+  }
+
+  // Fallback check when a synthetic plan omits reservedData still protects timing/alignment patterns.
+  const { reservedData: _omitted, ...syntheticV4Plan } = v4Plan;
+  assert.throws(
+    () => createLogoGeometry(syntheticV4Plan, {
+      logoPosition: 'top',
+      logoSize: DEFAULT_LOGO_SIZE_PERCENT,
+      logoPadding: DEFAULT_LOGO_PADDING_PERCENT,
+    }),
+    /timing pattern/i,
+  );
+  const { reservedData: _omitted8, ...syntheticV8Plan } = v8Plan;
+  assert.throws(
+    () => createLogoGeometry(syntheticV8Plan, {
+      logoPosition: 'center',
+      logoSize: MIN_LOGO_SIZE_PERCENT,
+      logoPadding: MIN_LOGO_PADDING_PERCENT,
+    }),
+    /alignment pattern/i,
+  );
+});
+
+test('renders canvas dimensions and transparent vs opaque backgrounds via renderQrPlanToCanvas', () => {
+  const originalDocument = globalThis.document;
+  const calls = [];
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      return {
+        width: 0,
+        height: 0,
+        getContext(type) {
+          assert.equal(type, '2d');
+          return {
+            fillStyle: '',
+            fillRect(...args) { calls.push({ type: 'fillRect', fillStyle: this.fillStyle, args }); },
+            save() {},
+            scale() {},
+            restore() {},
+            beginPath() {},
+            moveTo() {},
+            lineTo() {},
+            arcTo() {},
+            closePath() {},
+            arc() {},
+            fill() {},
+          };
+        },
+      };
+    },
+  };
+
+  try {
+    const plan = createQrRenderPlan(createQrMatrix('Canvas test', 'M'), { size: 320, margin: 4 });
+    const opaqueCanvas = renderQrPlanToCanvas(plan, '#111111', '#ffffff', { transparentBackground: false });
+    assert.equal(opaqueCanvas.width, plan.outputSize);
+    assert.equal(opaqueCanvas.height, plan.outputSize);
+    assert.equal(calls[0].fillStyle, '#ffffff');
+    assert.deepEqual(calls[0].args, [0, 0, plan.outputSize, plan.outputSize]);
+
+    calls.length = 0;
+    const transparentCanvas = renderQrPlanToCanvas(plan, '#111111', '#ffffff', { transparentBackground: true });
+    assert.equal(transparentCanvas.width, plan.outputSize);
+    assert.ok(calls.every((call) => call.fillStyle !== '#ffffff'));
+
+    globalThis.document.createElement = () => ({ width: 0, height: 0, getContext: () => null });
+    assert.throws(() => renderQrPlanToCanvas(plan, '#111111', '#ffffff'), /could not be drawn/);
+  } finally {
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+test('rejects malformed SVG input missing closing tag or viewBox and rejects mismatched PNG dimensions', async () => {
+  const plan = createQrRenderPlan(createQrMatrix('SVG guard', 'H'), { size: 320, margin: 2 });
+  const geometry = createLogoGeometry(plan, { logoSize: 18, logoPadding: 16 });
+  const validSvg = renderQrPlanToSvg(plan, '#111111', '#ffffff', { transparentBackground: true });
+  const truncatedSvg = validSvg.replace(/<\/svg>$/, '');
+  assert.throws(() => applyLogoToSvg(truncatedSvg, 'data:image/png;base64,AAAA', geometry), /closing <\/svg>/);
+  assert.throws(() => applyLogoToSvg('<svg></svg>', 'data:image/png;base64,AAAA', geometry), /no usable viewBox/);
+
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+  globalThis.Image = class {
+    set src(value) {
+      this.naturalWidth = value.includes('BAD_QR') ? 999 : plan.outputSize;
+      this.naturalHeight = this.naturalWidth;
+      queueMicrotask(() => this.onload());
+    }
+  };
+  globalThis.document = {
+    createElement: () => ({ width: 0, height: 0, getContext: () => null }),
+  };
+
+  try {
+    await assert.rejects(
+      applyLogoToPng('data:image/png;base64,BAD_QR', 'data:image/png;base64,LOGO', geometry),
+      /dimensions do not match/,
+    );
+    await assert.rejects(
+      applyLogoToPng('data:image/png;base64,QR', 'data:image/png;base64,LOGO', geometry),
+      /could not be drawn/,
+    );
+  } finally {
+    if (originalImage === undefined) delete globalThis.Image;
+    else globalThis.Image = originalImage;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+test('saves and restores all six non-Wi-Fi QR types in history', () => {
+  const storage = memoryStorage();
+  const cases = [
+    { type: 'text', values: { ...blank, text: 'Hello QuickQR' } },
+    { type: 'website', values: { ...blank, website: 'https://example.org/docs' } },
+    { type: 'video', values: { ...blank, video: 'https://video.example.org/watch?v=1' } },
+    { type: 'email', values: { ...blank, email: 'alex@example.org', subject: 'Hi', message: 'Check this' } },
+    { type: 'phone', values: { ...blank, phone: '+1 (555) 234-5678' } },
+    {
+      type: 'contact',
+      values: {
+        ...blank,
+        fullName: 'Alex Morgan',
+        organization: 'QuickQR',
+        contactPhone: '+15552345678',
+        contactEmail: 'alex@example.org',
+        contactWebsite: 'https://example.org',
+      },
+    },
+  ];
+
+  let entries = [];
+  for (const item of cases) {
+    assert.equal(validateForm(item.type, item.values).valid, true);
+    const payload = buildQrContent(item.type, item.values);
+    const entry = createQrHistoryEntry({
+      type: item.type,
+      values: item.values,
+      payload,
+      settings: { size: 320, colorTheme: 'matrix', foreground: '#39FF14', background: '#071A12' },
+    });
+    entries = addQrHistoryEntry(entries, entry);
+  }
+
+  assert.equal(writeQrHistory(entries, storage), true);
+  const reloaded = readQrHistory(storage);
+  assert.equal(reloaded.error, false);
+  assert.equal(reloaded.entries.length, 6);
+
+  for (const item of cases) {
+    const match = reloaded.entries.find((candidate) => candidate.type === item.type);
+    const restored = getQrHistoryEntry(reloaded.entries, match.id);
+    assert.equal(restored.type, item.type);
+    assert.deepEqual(restored.values, item.values);
+    assert.equal(buildQrContent(restored.type, restored.values), restored.payload);
+  }
+});
+
+test('validates malformed history values and settings, preserves legacy compatibility, and falls back unknown themes', () => {
+  const malformedEntries = [
+    null,
+    [],
+    sampleHistoryEntry('bad-text-type', { values: { ...blank, text: 123 } }),
+    sampleHistoryEntry('null-text', { values: { ...blank, text: null } }),
+    sampleHistoryEntry('array-name', { type: 'contact', values: { ...blank, fullName: ['Alex'] } }),
+    sampleHistoryEntry('hidden-wifi', { values: { ...blank, text: 'ok', hidden: true } }),
+    sampleHistoryEntry('ssid-leak', { values: { ...blank, text: 'ok', ssid: 'MyNet' } }),
+    sampleHistoryEntry('password-leak', { values: { ...blank, text: 'ok', password: 'secret' } }),
+    sampleHistoryEntry('settings-array', { settings: [] }),
+    sampleHistoryEntry('bad-size', { settings: { size: 999, foreground: '#111111', background: '#ffffff' } }),
+    sampleHistoryEntry('bad-color', { settings: { size: 320, foreground: 'red', background: '#ffffff' } }),
+    sampleHistoryEntry('bad-theme-type', { settings: { size: 320, colorTheme: 42, foreground: '#111111', background: '#ffffff' } }),
+    sampleHistoryEntry('bad-logo-url', { settings: { size: 320, foreground: '#111111', background: '#ffffff', logoDataUrl: 'data:image/svg+xml;base64,AAAA' } }),
+    sampleHistoryEntry('bad-logo-enabled', { settings: { size: 320, foreground: '#111111', background: '#ffffff', logoEnabled: 'yes' } }),
+    sampleHistoryEntry('bad-date', { createdAt: 'not-a-date' }),
+  ];
+
+  for (const bad of malformedEntries) {
+    assert.deepEqual(
+      readQrHistory(memoryStorage(JSON.stringify({ version: 1, entries: [bad] }))),
+      { entries: [], error: true },
+    );
+  }
+
+  // Over-limit valid entries (>20) trim cleanly without flagging an error.
+  const overLimit = Array.from({ length: MAX_QR_HISTORY_ENTRIES + 3 }, (_, i) => sampleHistoryEntry(`ok-${i}`));
+  const trimmed = readQrHistory(memoryStorage(JSON.stringify({ version: 1, entries: overLimit })));
+  assert.equal(trimmed.error, false);
+  assert.equal(trimmed.entries.length, MAX_QR_HISTORY_ENTRIES);
+
+  // Legacy entries with missing logoEnabled/logoDataUrl and unknown theme IDs remain restorable.
+  const legacyWithUnknownTheme = sampleHistoryEntry('legacy-unknown-theme', {
+    settings: {
+      size: 320,
+      colorTheme: 'legacy-neon',
+      foreground: '#123456',
+      background: '#abcdef',
+    },
+  });
+  const legacyWithLogoNoFlag = sampleHistoryEntry('legacy-logo-only', {
+    settings: {
+      size: 320,
+      foreground: '#111111',
+      background: '#FFFFFF',
+      logoDataUrl: 'data:image/png;base64,AAAA',
+    },
+  });
+
+  const legacyRead = readQrHistory(memoryStorage(JSON.stringify({
+    version: 1,
+    entries: [legacyWithUnknownTheme, legacyWithLogoNoFlag],
+  })));
+  assert.equal(legacyRead.error, false);
+  const restoredUnknown = getQrHistoryEntry(legacyRead.entries, 'legacy-unknown-theme');
+  assert.equal(restoredUnknown.settings.colorTheme, CUSTOM_QR_THEME_ID);
+  assert.equal(restoredUnknown.settings.logoEnabled, false);
+  assert.equal(restoredUnknown.settings.logoDataUrl, '');
+  assert.equal(isQrColorThemeCompatible('legacy-neon', '#123456', '#abcdef'), true);
+  assert.equal(getQrColorThemeId({ colorTheme: 'legacy-neon', foreground: '#123456', background: '#abcdef' }), CUSTOM_QR_THEME_ID);
+
+  const restoredLogoOnly = getQrHistoryEntry(legacyRead.entries, 'legacy-logo-only');
+  assert.equal(restoredLogoOnly.settings.logoEnabled, true);
+  assert.equal(restoredLogoOnly.settings.logoDataUrl, 'data:image/png;base64,AAAA');
+});
+
+test('skips logo compression when logo is disabled and preserves state on storage write failure', async () => {
+  let compressCalls = 0;
+  const preparedDisabled = await prepareSettingsForHistory(
+    {
+      size: 320,
+      foreground: '#111111',
+      background: '#ffffff',
+      logoEnabled: false,
+      logoDataUrl: 'data:image/png;base64,RETAINED',
+    },
+    async () => {
+      compressCalls += 1;
+      return 'data:image/png;base64,COMPRESSED';
+    },
+  );
+  assert.equal(compressCalls, 0);
+  assert.equal(preparedDisabled.logoEnabled, false);
+  assert.equal(preparedDisabled.logoDataUrl, '');
+
+  const preparedEnabled = await prepareSettingsForHistory(
+    {
+      size: 320,
+      foreground: '#111111',
+      background: '#ffffff',
+      logoEnabled: true,
+      logoDataUrl: 'data:image/png;base64,RETAINED',
+    },
+    async () => {
+      compressCalls += 1;
+      return 'data:image/png;base64,COMPRESSED';
+    },
+  );
+  assert.equal(compressCalls, 1);
+  assert.equal(preparedEnabled.logoEnabled, true);
+  assert.equal(preparedEnabled.logoDataUrl, 'data:image/png;base64,COMPRESSED');
+
+  // Restoring an entry with retained logoDataUrl and logoEnabled: false keeps both and uses ECC M.
+  const storage = memoryStorage();
+  const retainedEntry = sampleHistoryEntry('disabled-logo', {
+    settings: {
+      size: 320,
+      foreground: '#111111',
+      background: '#ffffff',
+      logoEnabled: false,
+      logoDataUrl: 'data:image/png;base64,AAAA',
+    },
+  });
+  assert.equal(writeQrHistory([retainedEntry], storage), true);
+  const restored = getQrHistoryEntry(readQrHistory(storage).entries, 'disabled-logo');
+  assert.equal(restored.settings.logoEnabled, false);
+  assert.equal(restored.settings.logoDataUrl, 'data:image/png;base64,AAAA');
+  assert.equal(getQrErrorCorrectionLevel(restored.settings.logoEnabled, Boolean(restored.settings.logoDataUrl)), 'M');
+
+  // Storage quota failure must keep currentEntries unchanged.
+  const existing = [sampleHistoryEntry('existing')];
+  const candidate = [sampleHistoryEntry('unsaved'), ...existing];
+  const failingStorage = {
+    getItem() { return null; },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  const failedPersist = persistQrHistory(existing, candidate, failingStorage);
+  assert.equal(failedPersist.saved, false);
+  assert.deepEqual(failedPersist.entries, existing);
+});
+
+test('handles logo upload, downscaling, and history compression failures', async () => {
+  assert.match(validateLogoFile({ name: 'empty.png', type: 'image/png', size: 0 }), /empty/);
+  assert.match(validateLogoFile({ name: 'noext', type: 'image/png', size: 100 }), /PNG, JPG, JPEG, or WEBP/);
+
+  const originalFileReader = globalThis.FileReader;
+  const originalImage = globalThis.Image;
+  const originalDocument = globalThis.document;
+
+  let mockWidth = 1024;
+  let mockHeight = 512;
+  let failImageLoad = false;
+  let failFileRead = false;
+  let mockDataUrlSize = 1024;
+
+  globalThis.FileReader = class {
+    readAsDataURL() {
+      queueMicrotask(() => {
+        if (failFileRead) {
+          this.onerror();
+        } else {
+          this.result = 'data:image/png;base64,RAW';
+          this.onload();
+        }
+      });
+    }
+  };
+  globalThis.Image = class {
+    set src(value) {
+      this.naturalWidth = mockWidth;
+      this.naturalHeight = mockHeight;
+      queueMicrotask(() => (failImageLoad ? this.onerror() : this.onload()));
+    }
+  };
+  globalThis.document = {
+    createElement() {
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return { drawImage() {} };
+        },
+        toDataURL() {
+          return `data:image/png;base64,${'A'.repeat(mockDataUrlSize)}`;
+        },
+      };
+    },
+  };
+
+  try {
+    const uploaded = await readLogoFile({ name: 'logo.png', type: 'image/png', size: 2048 });
+    assert.match(uploaded, /^data:image\/png;base64,/);
+
+    mockWidth = 5000;
+    mockHeight = 4000;
+    await assert.rejects(
+      readLogoFile({ name: 'huge.png', type: 'image/png', size: 2048 }),
+      /16 megapixels/,
+    );
+
+    mockWidth = 128;
+    mockHeight = 128;
+    failImageLoad = true;
+    await assert.rejects(
+      readLogoFile({ name: 'broken.png', type: 'image/png', size: 2048 }),
+      /could not be opened/,
+    );
+    failImageLoad = false;
+
+    failFileRead = true;
+    await assert.rejects(
+      readLogoFile({ name: 'unreadable.png', type: 'image/png', size: 2048 }),
+      /could not be read/,
+    );
+    failFileRead = false;
+
+    mockDataUrlSize = 90 * 1024;
+    await assert.rejects(
+      createHistoryLogoDataUrl('data:image/png;base64,AAAA'),
+      /could not be compressed enough/,
+    );
+  } finally {
+    if (originalFileReader === undefined) delete globalThis.FileReader;
+    else globalThis.FileReader = originalFileReader;
+    if (originalImage === undefined) delete globalThis.Image;
+    else globalThis.Image = originalImage;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+test('formats helpful generation error messages for finder overlap, capacity overflow, and logo errors', () => {
+  const overlap = new LogoFinderOverlapError();
+  assert.equal(getQrGenerationErrorMessage(overlap), overlap.message);
+
+  let capacityError = null;
+  try {
+    createQrMatrix('x'.repeat(2000), 'H');
+  } catch (err) {
+    capacityError = err;
+  }
+  assert.ok(capacityError);
+  assert.match(getQrGenerationErrorMessage(capacityError), /too long/i);
+
+  assert.equal(
+    getQrGenerationErrorMessage(new Error('The logo image is invalid.')),
+    'The logo image is invalid.',
+  );
+  assert.match(
+    getQrGenerationErrorMessage(new Error('Unexpected failure')),
+    /could not be generated/,
+  );
+});
+
+test('keeps modern chamfered module polygon coordinates bounded inside each module cell', () => {
+  const plan = createQrRenderPlan(createQrMatrix('Modern geometry check', 'M'), { size: 320, margin: 2, style: 'modern' });
+  const chamferedModules = plan.darkModules.filter((module) => module.shape === 'chamfered');
+  assert.ok(chamferedModules.length > 0);
+  const svg = renderQrPlanToSvg(plan, '#111111', '#ffffff');
+  const polygons = [...svg.matchAll(/<polygon points="([^"]+)"/g)];
+  assert.equal(polygons.length, chamferedModules.length);
+  for (let i = 0; i < chamferedModules.length; i += 1) {
+    const mod = chamferedModules[i];
+    const coords = polygons[i][1].split(' ').map((pair) => pair.split(',').map(Number));
+    for (const [px, py] of coords) {
+      assert.ok(px >= mod.x && px <= mod.x + 1, `x=${px} out of [${mod.x}, ${mod.x + 1}]`);
+      assert.ok(py >= mod.y && py <= mod.y + 1, `y=${py} out of [${mod.y}, ${mod.y + 1}]`);
+    }
+  }
 });

@@ -93,10 +93,33 @@ export async function createHistoryLogoDataUrl(dataUrl) {
 }
 
 export class LogoFinderOverlapError extends Error {
-  constructor() {
-    super('This logo backing would cover a QR finder pattern. Reduce the logo size or padding, or choose another position.');
+  constructor(
+    message = 'This logo backing would cover a QR finder pattern. Reduce the logo size or padding, or choose another position.',
+  ) {
+    super(message);
     this.name = 'LogoFinderOverlapError';
   }
+}
+
+export function getQrGenerationErrorMessage(error) {
+  if (error instanceof LogoFinderOverlapError) return error.message;
+  const message = error instanceof Error ? error.message : '';
+  if (/too big|amount of data/i.test(message)) {
+    return 'This content is too long to encode in a QR code with these settings. Try shortening the content or turning off the logo.';
+  }
+  if (/^(?:The logo|The image|Choose an image|Logo )/i.test(message)) {
+    return message;
+  }
+  return 'This QR code could not be generated. Try shortening the content or using a different logo.';
+}
+
+export async function prepareSettingsForHistory(settings, compressLogo = createHistoryLogoDataUrl) {
+  const logoEnabled = Boolean(settings?.logoEnabled) && Boolean(settings?.logoDataUrl);
+  return {
+    ...settings,
+    logoEnabled,
+    logoDataUrl: logoEnabled ? await compressLogo(settings.logoDataUrl) : '',
+  };
 }
 
 function validateLogoSettings(settings) {
@@ -134,15 +157,163 @@ function intersects(first, second) {
     && first.y + first.height > second.y;
 }
 
-function getFinderPatternBounds(plan) {
-  const { margin, moduleSize } = plan;
-  const finderSize = 7;
-  return [
-    { x: margin, y: margin, width: finderSize, height: finderSize },
-    { x: margin + moduleSize - finderSize, y: margin, width: finderSize, height: finderSize },
-    { x: margin, y: margin + moduleSize - finderSize, width: finderSize, height: finderSize },
-  ];
+const ALIGNMENT_PATTERN_POSITIONS = [
+  [],
+  [],
+  [6, 18],
+  [6, 22],
+  [6, 26],
+  [6, 30],
+  [6, 34],
+  [6, 22, 38],
+  [6, 24, 42],
+  [6, 26, 46],
+  [6, 28, 50],
+  [6, 30, 54],
+  [6, 32, 58],
+  [6, 34, 62],
+  [6, 26, 46, 66],
+  [6, 26, 48, 70],
+  [6, 26, 50, 74],
+  [6, 30, 54, 78],
+  [6, 30, 56, 82],
+  [6, 30, 58, 86],
+  [6, 34, 62, 90],
+  [6, 28, 50, 72, 94],
+  [6, 26, 50, 74, 98],
+  [6, 30, 54, 78, 102],
+  [6, 28, 54, 80, 106],
+  [6, 32, 58, 84, 110],
+  [6, 30, 58, 86, 114],
+  [6, 34, 62, 90, 118],
+  [6, 26, 50, 74, 98, 122],
+  [6, 30, 54, 78, 102, 126],
+  [6, 26, 52, 78, 104, 130],
+  [6, 30, 56, 82, 108, 134],
+  [6, 34, 60, 86, 112, 138],
+  [6, 30, 58, 86, 114, 142],
+  [6, 34, 62, 90, 118, 146],
+  [6, 30, 54, 78, 102, 126, 150],
+  [6, 24, 50, 76, 102, 128, 154],
+  [6, 28, 54, 80, 106, 132, 158],
+  [6, 32, 58, 84, 110, 136, 162],
+  [6, 26, 54, 82, 110, 138, 166],
+  [6, 30, 58, 86, 114, 142, 170],
+];
+
+function classifyReservedModule(row, column, moduleSize) {
+  if (
+    (row < 8 && column < 8)
+    || (row < 8 && column >= moduleSize - 8)
+    || (row >= moduleSize - 8 && column < 8)
+  ) {
+    return 'finder';
+  }
+  if (
+    (row === 8 && (column <= 8 || column >= moduleSize - 8))
+    || (column === 8 && (row <= 8 || row >= moduleSize - 7))
+    || (moduleSize >= 45 && (
+      (row < 6 && column >= moduleSize - 11 && column < moduleSize - 8)
+      || (column < 6 && row >= moduleSize - 11 && row < moduleSize - 8)
+    ))
+  ) {
+    return 'format';
+  }
+  if (row === 6 || column === 6) {
+    return 'timing';
+  }
+  return 'alignment';
 }
+
+function getFallbackFunctionalOverlap(plan, backingBounds) {
+  const { margin, moduleSize } = plan;
+  const finderSeparatorBounds = [
+    { x: margin, y: margin, width: 8, height: 8 },
+    { x: margin + moduleSize - 8, y: margin, width: 8, height: 8 },
+    { x: margin, y: margin + moduleSize - 8, width: 8, height: 8 },
+  ];
+  if (finderSeparatorBounds.some((bounds) => intersects(backingBounds, bounds))) {
+    return 'finder';
+  }
+
+  const formatAndVersionBounds = [
+    { x: margin, y: margin + 8, width: 9, height: 1 },
+    { x: margin + 8, y: margin, width: 1, height: 9 },
+    { x: margin + moduleSize - 8, y: margin + 8, width: 8, height: 1 },
+    { x: margin + 8, y: margin + moduleSize - 8, width: 1, height: 8 },
+  ];
+  if (moduleSize >= 45) {
+    formatAndVersionBounds.push(
+      { x: margin + moduleSize - 11, y: margin, width: 3, height: 6 },
+      { x: margin, y: margin + moduleSize - 11, width: 6, height: 3 },
+    );
+  }
+  if (formatAndVersionBounds.some((bounds) => intersects(backingBounds, bounds))) {
+    return 'format';
+  }
+
+  const timingLength = moduleSize - 16;
+  if (timingLength > 0) {
+    const timingBounds = [
+      { x: margin + 8, y: margin + 6, width: timingLength, height: 1 },
+      { x: margin + 6, y: margin + 8, width: 1, height: timingLength },
+    ];
+    if (timingBounds.some((bounds) => intersects(backingBounds, bounds))) {
+      return 'timing';
+    }
+  }
+
+  const version = (moduleSize - 17) / 4;
+  if (Number.isInteger(version) && version >= 2 && version < ALIGNMENT_PATTERN_POSITIONS.length) {
+    const coords = ALIGNMENT_PATTERN_POSITIONS[version];
+    const last = coords.length - 1;
+    for (let r = 0; r < coords.length; r += 1) {
+      for (let c = 0; c < coords.length; c += 1) {
+        if ((r === 0 && c === 0) || (r === 0 && c === last) || (r === last && c === 0)) continue;
+        const bounds = {
+          x: margin + coords[c] - 2,
+          y: margin + coords[r] - 2,
+          width: 5,
+          height: 5,
+        };
+        if (intersects(backingBounds, bounds)) return 'alignment';
+      }
+    }
+  }
+  return null;
+}
+
+function getFunctionalOverlapKind(plan, backingBounds) {
+  const { margin, moduleSize, reservedData } = plan;
+  if (reservedData && reservedData.length === moduleSize * moduleSize) {
+    const minCol = Math.max(0, Math.floor(backingBounds.x - margin));
+    const maxCol = Math.min(moduleSize - 1, Math.ceil(backingBounds.x + backingBounds.width - margin) - 1);
+    const minRow = Math.max(0, Math.floor(backingBounds.y - margin));
+    const maxRow = Math.min(moduleSize - 1, Math.ceil(backingBounds.y + backingBounds.height - margin) - 1);
+    const priority = { finder: 4, format: 3, timing: 2, alignment: 1 };
+    let worst = null;
+
+    for (let row = minRow; row <= maxRow; row += 1) {
+      for (let column = minCol; column <= maxCol; column += 1) {
+        if (!reservedData[row * moduleSize + column]) continue;
+        const moduleBounds = { x: margin + column, y: margin + row, width: 1, height: 1 };
+        if (!intersects(backingBounds, moduleBounds)) continue;
+        const kind = classifyReservedModule(row, column, moduleSize);
+        if (!worst || priority[kind] > priority[worst]) worst = kind;
+      }
+    }
+    return worst;
+  }
+
+  return getFallbackFunctionalOverlap(plan, backingBounds);
+}
+
+const OVERLAP_MESSAGES = {
+  finder: 'This logo backing would cover a QR finder pattern. Reduce the logo size or padding, or choose another position.',
+  format: 'This logo backing would cover QR format or version information. Reduce the logo size or padding, or choose another position.',
+  timing: 'This logo backing would cover a QR timing pattern. Reduce the logo size or padding, or choose another position.',
+  alignment: 'This logo backing would cover a QR alignment pattern. Reduce the logo size or padding, or choose another position.',
+};
 
 export function createLogoGeometry(plan, settings) {
   const { logoPosition, logoSize, logoPadding } = validateLogoSettings(settings);
@@ -198,8 +369,9 @@ export function createLogoGeometry(plan, settings) {
     width: backing.size,
     height: backing.size,
   };
-  if (getFinderPatternBounds(plan).some((finder) => intersects(backingBounds, finder))) {
-    throw new LogoFinderOverlapError();
+  const overlapKind = getFunctionalOverlapKind(plan, backingBounds);
+  if (overlapKind) {
+    throw new LogoFinderOverlapError(OVERLAP_MESSAGES[overlapKind]);
   }
 
   return {
@@ -282,6 +454,7 @@ export async function applyLogoToPng(qrDataUrl, logoDataUrl, geometry) {
 export function applyLogoToSvg(svg, logoDataUrl, geometry) {
   if (!LOGO_DATA_URL_PATTERN.test(logoDataUrl)) throw new Error('The logo image is invalid.');
   assertLogoGeometry(geometry);
+  if (typeof svg !== 'string') throw new Error('The generated SVG markup is invalid.');
   const viewBox = svg.match(/\bviewBox="([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)"/);
   if (!viewBox) throw new Error('The generated SVG has no usable viewBox.');
 
@@ -289,7 +462,10 @@ export function applyLogoToSvg(svg, logoDataUrl, geometry) {
   if (viewWidth !== geometry.moduleCount || viewHeight !== geometry.moduleCount) {
     throw new Error('The SVG dimensions do not match the calculated logo placement.');
   }
+  if (!/<svg\b/i.test(svg) || !/<\/svg>\s*$/i.test(svg)) {
+    throw new Error('The generated SVG is missing its closing </svg> tag.');
+  }
   const logoMarkup = `<g data-quickqr-logo="true"><rect x="${minX + geometry.backing.x}" y="${minY + geometry.backing.y}" width="${geometry.backing.size}" height="${geometry.backing.size}" fill="#ffffff"/><image x="${minX + geometry.logo.x}" y="${minY + geometry.logo.y}" width="${geometry.logo.size}" height="${geometry.logo.size}" href="${logoDataUrl}" preserveAspectRatio="xMidYMid meet"/></g>`;
 
-  return svg.replace(/<\/svg>\s*$/, `${logoMarkup}</svg>`);
+  return svg.replace(/<\/svg>\s*$/i, `${logoMarkup}</svg>`);
 }

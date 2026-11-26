@@ -4,6 +4,7 @@ import {
   addQrHistoryEntry,
   createQrHistoryEntry,
   getQrHistoryEntry,
+  persistQrHistory,
   readQrHistory,
   removeQrHistoryEntry,
   writeQrHistory,
@@ -11,17 +12,17 @@ import {
 import {
   applyLogoToPng,
   applyLogoToSvg,
-  createHistoryLogoDataUrl,
   createLogoGeometry,
   DEFAULT_LOGO_PADDING_PERCENT,
   DEFAULT_LOGO_POSITION,
   DEFAULT_LOGO_SIZE_PERCENT,
+  getQrGenerationErrorMessage,
   LOGO_POSITION_OPTIONS,
-  LogoFinderOverlapError,
   MAX_LOGO_PADDING_PERCENT,
   MAX_LOGO_SIZE_PERCENT,
   MIN_LOGO_PADDING_PERCENT,
   MIN_LOGO_SIZE_PERCENT,
+  prepareSettingsForHistory,
   readLogoFile,
 } from './qrLogo.js';
 import {
@@ -725,6 +726,12 @@ function App() {
   const explicitGenerationRef = useRef(null);
 
   useEffect(() => {
+    if (initialHistory.error && initialHistory.entries.length > 0 && writeQrHistory(initialHistory.entries)) {
+      setHistoryStorageError(false);
+    }
+  }, [initialHistory]);
+
+  useEffect(() => {
     if (!svgUrl) return undefined;
     return () => URL.revokeObjectURL(svgUrl);
   }, [svgUrl]);
@@ -810,12 +817,7 @@ function App() {
           if (explicitGeneration) {
             if (type !== 'wifi') {
               try {
-                const historySettings = {
-                  ...settings,
-                  logoDataUrl: settings.logoDataUrl
-                    ? await createHistoryLogoDataUrl(settings.logoDataUrl)
-                    : '',
-                };
+                const historySettings = await prepareSettingsForHistory(settings);
                 const entry = createQrHistoryEntry({
                   type,
                   values,
@@ -824,9 +826,10 @@ function App() {
                 });
                 if (entry) {
                   const nextHistory = addQrHistoryEntry(historyRef.current, entry);
-                  historyRef.current = nextHistory;
-                  setHistory(nextHistory);
-                  setHistoryStorageError(!writeQrHistory(nextHistory));
+                  const result = persistQrHistory(historyRef.current, nextHistory);
+                  historyRef.current = result.entries;
+                  setHistory(result.entries);
+                  setHistoryStorageError(!result.saved);
                 }
               } catch {
                 setHistoryStorageError(true);
@@ -852,11 +855,9 @@ function App() {
         } catch {
           if (active) setSvgError('The SVG version could not be created. You can still download the PNG.');
         }
-      } catch {
+      } catch (error) {
         if (active) {
-          setGenerationError(error instanceof LogoFinderOverlapError
-            ? error.message
-            : 'This QR code could not be generated. Try shortening the content or using a different logo.');
+          setGenerationError(getQrGenerationErrorMessage(error));
           if (explicitGeneration) explicitGenerationRef.current = null;
         }
       } finally {
@@ -906,9 +907,10 @@ function App() {
   };
 
   const saveHistoryChanges = (nextHistory) => {
-    historyRef.current = nextHistory;
-    setHistory(nextHistory);
-    setHistoryStorageError(!writeQrHistory(nextHistory));
+    const result = persistQrHistory(historyRef.current, nextHistory);
+    historyRef.current = result.entries;
+    setHistory(result.entries);
+    setHistoryStorageError(!result.saved);
   };
 
   const handleRestore = (id) => {

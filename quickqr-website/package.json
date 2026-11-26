@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/qrContent.test.js"
+    "test": "node --test src/qrContent.test.js",
+    "verify:decode": "node scripts/verify-qr-decode.mjs"
   },
   "dependencies": {
     "qrcode": "^1.5.4",
