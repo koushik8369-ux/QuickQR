@@ -969,7 +969,7 @@ select.form-control {
 
 .logo-position-options {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -1841,6 +1841,10 @@ select.form-control {
   @media (max-width: 420px) {
     .header-action {
       display: none;
+    }
+
+    .logo-position-options {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 

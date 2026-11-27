@@ -3,9 +3,10 @@ export const MIN_LOGO_SIZE_PERCENT = 12;
 export const MAX_LOGO_SIZE_PERCENT = 24;
 export const DEFAULT_LOGO_SIZE_PERCENT = 18;
 export const LOGO_POSITION_OPTIONS = [
-  { id: 'center', label: 'Center' },
-  { id: 'top', label: 'Top' },
-  { id: 'bottom', label: 'Bottom' },
+  { id: 'center', label: 'Center', description: 'Center the logo on the QR code.' },
+  { id: 'top', label: 'Top', description: 'Place the logo near the top of the QR code.' },
+  { id: 'bottom', label: 'Bottom', description: 'Place the logo near the bottom of the QR code.' },
+  { id: 'smart', label: 'Smart', description: 'Automatically places the logo in a balanced safe area away from protected QR patterns.' },
 ];
 export const LOGO_POSITION_IDS = LOGO_POSITION_OPTIONS.map(({ id }) => id);
 export const DEFAULT_LOGO_POSITION = 'center';
@@ -107,7 +108,7 @@ export function getQrGenerationErrorMessage(error) {
   if (/too big|amount of data/i.test(message)) {
     return 'This content is too long to encode in a QR code with these settings. Try shortening the content or turning off the logo.';
   }
-  if (/^(?:The logo|The image|Choose an image|Logo )/i.test(message)) {
+  if (/^(?:The logo|The image|Choose an image|Logo |No safe logo|The smart logo|The QR )/i.test(message)) {
     return message;
   }
   return 'This QR code could not be generated. Try shortening the content or using a different logo.';
@@ -225,87 +226,173 @@ function classifyReservedModule(row, column, moduleSize) {
   return 'alignment';
 }
 
-function getFallbackFunctionalOverlap(plan, backingBounds) {
-  const { margin, moduleSize } = plan;
-  const finderSeparatorBounds = [
-    { x: margin, y: margin, width: 8, height: 8 },
-    { x: margin + moduleSize - 8, y: margin, width: 8, height: 8 },
-    { x: margin, y: margin + moduleSize - 8, width: 8, height: 8 },
-  ];
-  if (finderSeparatorBounds.some((bounds) => intersects(backingBounds, bounds))) {
-    return 'finder';
+function buildFallbackReservedData(moduleSize) {
+  const version = (moduleSize - 17) / 4;
+  if (!Number.isInteger(version) || version < 1 || version >= ALIGNMENT_PATTERN_POSITIONS.length) {
+    throw new Error('The QR render plan cannot be used to position a logo.');
   }
 
-  const formatAndVersionBounds = [
-    { x: margin, y: margin + 8, width: 9, height: 1 },
-    { x: margin + 8, y: margin, width: 1, height: 9 },
-    { x: margin + moduleSize - 8, y: margin + 8, width: 8, height: 1 },
-    { x: margin + 8, y: margin + moduleSize - 8, width: 1, height: 8 },
-  ];
+  const reserved = new Uint8Array(moduleSize * moduleSize);
+  const markRect = (rowStart, colStart, height, width) => {
+    for (let r = rowStart; r < rowStart + height; r += 1) {
+      for (let c = colStart; c < colStart + width; c += 1) {
+        if (r >= 0 && r < moduleSize && c >= 0 && c < moduleSize) {
+          reserved[r * moduleSize + c] = 1;
+        }
+      }
+    }
+  };
+
+  // Three 8x8 finder + separator zones
+  markRect(0, 0, 8, 8);
+  markRect(0, moduleSize - 8, 8, 8);
+  markRect(moduleSize - 8, 0, 8, 8);
+
+  // Format information and fixed dark module
+  markRect(8, 0, 1, 9);
+  markRect(0, 8, 9, 1);
+  markRect(8, moduleSize - 8, 1, 8);
+  markRect(moduleSize - 8, 8, 8, 1);
+
+  // Version information (Version 7+)
   if (moduleSize >= 45) {
-    formatAndVersionBounds.push(
-      { x: margin + moduleSize - 11, y: margin, width: 3, height: 6 },
-      { x: margin, y: margin + moduleSize - 11, width: 6, height: 3 },
-    );
-  }
-  if (formatAndVersionBounds.some((bounds) => intersects(backingBounds, bounds))) {
-    return 'format';
+    markRect(0, moduleSize - 11, 6, 3);
+    markRect(moduleSize - 11, 0, 3, 6);
   }
 
+  // Timing patterns
   const timingLength = moduleSize - 16;
   if (timingLength > 0) {
-    const timingBounds = [
-      { x: margin + 8, y: margin + 6, width: timingLength, height: 1 },
-      { x: margin + 6, y: margin + 8, width: 1, height: timingLength },
-    ];
-    if (timingBounds.some((bounds) => intersects(backingBounds, bounds))) {
-      return 'timing';
+    markRect(6, 8, 1, timingLength);
+    markRect(8, 6, timingLength, 1);
+  }
+
+  // Alignment patterns
+  const coords = ALIGNMENT_PATTERN_POSITIONS[version];
+  const last = coords.length - 1;
+  for (let r = 0; r < coords.length; r += 1) {
+    for (let c = 0; c < coords.length; c += 1) {
+      if ((r === 0 && c === 0) || (r === 0 && c === last) || (r === last && c === 0)) continue;
+      markRect(coords[r] - 2, coords[c] - 2, 5, 5);
     }
   }
 
-  const version = (moduleSize - 17) / 4;
-  if (Number.isInteger(version) && version >= 2 && version < ALIGNMENT_PATTERN_POSITIONS.length) {
-    const coords = ALIGNMENT_PATTERN_POSITIONS[version];
-    const last = coords.length - 1;
-    for (let r = 0; r < coords.length; r += 1) {
-      for (let c = 0; c < coords.length; c += 1) {
-        if ((r === 0 && c === 0) || (r === 0 && c === last) || (r === last && c === 0)) continue;
-        const bounds = {
-          x: margin + coords[c] - 2,
-          y: margin + coords[r] - 2,
-          width: 5,
-          height: 5,
-        };
-        if (intersects(backingBounds, bounds)) return 'alignment';
-      }
-    }
-  }
-  return null;
+  return reserved;
 }
 
-function getFunctionalOverlapKind(plan, backingBounds) {
-  const { margin, moduleSize, reservedData } = plan;
-  if (reservedData && reservedData.length === moduleSize * moduleSize) {
-    const minCol = Math.max(0, Math.floor(backingBounds.x - margin));
-    const maxCol = Math.min(moduleSize - 1, Math.ceil(backingBounds.x + backingBounds.width - margin) - 1);
-    const minRow = Math.max(0, Math.floor(backingBounds.y - margin));
-    const maxRow = Math.min(moduleSize - 1, Math.ceil(backingBounds.y + backingBounds.height - margin) - 1);
-    const priority = { finder: 4, format: 3, timing: 2, alignment: 1 };
-    let worst = null;
+function resolveReservedData(plan) {
+  const expectedLength = plan.moduleSize * plan.moduleSize;
+  if (plan.reservedData === undefined) {
+    return buildFallbackReservedData(plan.moduleSize);
+  }
+  const { reservedData } = plan;
+  if (
+    !reservedData
+    || (!Array.isArray(reservedData) && !ArrayBuffer.isView(reservedData))
+    || reservedData.length !== expectedLength
+  ) {
+    throw new Error('The QR reserved-module map is invalid.');
+  }
+  for (let i = 0; i < expectedLength; i += 1) {
+    const value = reservedData[i];
+    if (value !== 0 && value !== 1 && typeof value !== 'boolean') {
+      throw new Error('The QR reserved-module map is invalid.');
+    }
+  }
+  return reservedData;
+}
 
-    for (let row = minRow; row <= maxRow; row += 1) {
-      for (let column = minCol; column <= maxCol; column += 1) {
-        if (!reservedData[row * moduleSize + column]) continue;
-        const moduleBounds = { x: margin + column, y: margin + row, width: 1, height: 1 };
-        if (!intersects(backingBounds, moduleBounds)) continue;
-        const kind = classifyReservedModule(row, column, moduleSize);
-        if (!worst || priority[kind] > priority[worst]) worst = kind;
+function findSmartBackingPlacement(reservedData, moduleSize, backingSize) {
+  if (backingSize > moduleSize) return null;
+
+  const heights = new Int32Array(moduleSize);
+  const candidates = [];
+
+  for (let r1 = 0; r1 < moduleSize; r1 += 1) {
+    for (let c = 0; c < moduleSize; c += 1) {
+      heights[c] = reservedData[r1 * moduleSize + c] ? 0 : heights[c] + 1;
+    }
+
+    const stack = [];
+    for (let c = 0; c <= moduleSize; c += 1) {
+      const height = c < moduleSize ? heights[c] : 0;
+      let startColumn = c;
+      while (stack.length > 0 && stack[stack.length - 1].height > height) {
+        const top = stack.pop();
+        startColumn = top.c0;
+        const width = c - top.c0;
+        if (width >= backingSize && top.height >= backingSize) {
+          candidates.push({
+            r0: r1 - top.height + 1,
+            r1: r1 + 1,
+            c0: top.c0,
+            c1: c,
+          });
+        }
+      }
+      if (stack.length === 0 || stack[stack.length - 1].height < height) {
+        stack.push({ c0: startColumn, height });
       }
     }
-    return worst;
   }
 
-  return getFallbackFunctionalOverlap(plan, backingBounds);
+  const matrixCenter = moduleSize / 2;
+  const targetOrigin = (moduleSize - backingSize) / 2;
+  let best = null;
+
+  for (const rect of candidates) {
+    const bx = Math.min(rect.c1 - backingSize, Math.max(rect.c0, targetOrigin));
+    const by = Math.min(rect.r1 - backingSize, Math.max(rect.r0, targetOrigin));
+    const dx = Math.abs(bx + backingSize / 2 - matrixCenter);
+    const dy = Math.abs(by + backingSize / 2 - matrixCenter);
+    const distance = Math.hypot(dx, dy);
+    const slack = Math.min(
+      bx - rect.c0,
+      rect.c1 - (bx + backingSize),
+      by - rect.r0,
+      rect.r1 - (by + backingSize),
+    );
+    const epsilon = 1e-9;
+
+    const isBetter = !best
+      || distance < best.distance - epsilon
+      || (Math.abs(distance - best.distance) <= epsilon && (
+        dx < best.dx - epsilon
+        || (Math.abs(dx - best.dx) <= epsilon && (
+          slack > best.slack + epsilon
+          || (Math.abs(slack - best.slack) <= epsilon && (
+            by < best.by - epsilon
+            || (Math.abs(by - best.by) <= epsilon && bx < best.bx)
+          ))
+        ))
+      ));
+
+    if (isBetter) {
+      best = { bx, by, distance, dx, slack };
+    }
+  }
+
+  return best ? { x: best.bx, y: best.by } : null;
+}
+
+function getFunctionalOverlapKind(reservedData, moduleSize, margin, backingBounds) {
+  const minCol = Math.max(0, Math.floor(backingBounds.x - margin));
+  const maxCol = Math.min(moduleSize - 1, Math.ceil(backingBounds.x + backingBounds.width - margin) - 1);
+  const minRow = Math.max(0, Math.floor(backingBounds.y - margin));
+  const maxRow = Math.min(moduleSize - 1, Math.ceil(backingBounds.y + backingBounds.height - margin) - 1);
+  const priority = { finder: 4, format: 3, timing: 2, alignment: 1 };
+  let worst = null;
+
+  for (let row = minRow; row <= maxRow; row += 1) {
+    for (let column = minCol; column <= maxCol; column += 1) {
+      if (!reservedData[row * moduleSize + column]) continue;
+      const moduleBounds = { x: margin + column, y: margin + row, width: 1, height: 1 };
+      if (!intersects(backingBounds, moduleBounds)) continue;
+      const kind = classifyReservedModule(row, column, moduleSize);
+      if (!worst || priority[kind] > priority[worst]) worst = kind;
+    }
+  }
+  return worst;
 }
 
 const OVERLAP_MESSAGES = {
@@ -313,6 +400,7 @@ const OVERLAP_MESSAGES = {
   format: 'This logo backing would cover QR format or version information. Reduce the logo size or padding, or choose another position.',
   timing: 'This logo backing would cover a QR timing pattern. Reduce the logo size or padding, or choose another position.',
   alignment: 'This logo backing would cover a QR alignment pattern. Reduce the logo size or padding, or choose another position.',
+  smart: 'No safe logo position fits without covering protected QR patterns. Reduce the logo size or padding.',
 };
 
 export function createLogoGeometry(plan, settings) {
@@ -334,22 +422,36 @@ export function createLogoGeometry(plan, settings) {
     throw new Error('The QR render plan cannot be used to position a logo.');
   }
 
+  const reservedData = resolveReservedData(plan);
   const logoBoxSize = plan.moduleCount * (logoSize / 100);
   const padding = Math.max(4 / plan.scale, logoBoxSize * (logoPadding / 100));
   const backingSize = logoBoxSize + padding * 2;
   const centerX = plan.moduleCount / 2;
-  const backingY = logoPosition === 'top'
-    ? plan.margin
-    : logoPosition === 'bottom'
-      ? plan.margin + plan.moduleSize - backingSize
-      : (plan.moduleCount - backingSize) / 2;
+
+  let backingX = centerX - backingSize / 2;
+  let backingY;
+  if (logoPosition === 'smart') {
+    const smartOrigin = findSmartBackingPlacement(reservedData, plan.moduleSize, backingSize);
+    if (!smartOrigin) {
+      throw new LogoFinderOverlapError(OVERLAP_MESSAGES.smart);
+    }
+    backingX = plan.margin + smartOrigin.x;
+    backingY = plan.margin + smartOrigin.y;
+  } else if (logoPosition === 'top') {
+    backingY = plan.margin;
+  } else if (logoPosition === 'bottom') {
+    backingY = plan.margin + plan.moduleSize - backingSize;
+  } else {
+    backingY = (plan.moduleCount - backingSize) / 2;
+  }
+
   const logo = {
-    x: centerX - logoBoxSize / 2,
+    x: backingX + padding,
     y: backingY + padding,
     size: logoBoxSize,
   };
   const backing = {
-    x: centerX - backingSize / 2,
+    x: backingX,
     y: backingY,
     size: backingSize,
   };
@@ -363,13 +465,25 @@ export function createLogoGeometry(plan, settings) {
     throw new Error('The logo backing must fit inside the QR image.');
   }
 
+  if (
+    logoPosition === 'smart'
+    && (
+      backing.x < plan.margin
+      || backing.y < plan.margin
+      || backing.x + backing.size > plan.margin + plan.moduleSize
+      || backing.y + backing.size > plan.margin + plan.moduleSize
+    )
+  ) {
+    throw new Error('The smart logo backing must stay inside the QR matrix.');
+  }
+
   const backingBounds = {
     x: backing.x,
     y: backing.y,
     width: backing.size,
     height: backing.size,
   };
-  const overlapKind = getFunctionalOverlapKind(plan, backingBounds);
+  const overlapKind = getFunctionalOverlapKind(reservedData, plan.moduleSize, plan.margin, backingBounds);
   if (overlapKind) {
     throw new LogoFinderOverlapError(OVERLAP_MESSAGES[overlapKind]);
   }

@@ -549,13 +549,14 @@ function QrSettings({ settings, onChange, onThemeSelect, onLogoUpload, onLogoRem
             />
             <div className="logo-position-control">
               <span className="logo-file-label" id="qr-logo-position-label">Logo position</span>
-              <div className="logo-position-options" role="group" aria-labelledby="qr-logo-position-label">
+              <div className="logo-position-options" role="group" aria-labelledby="qr-logo-position-label" aria-describedby="qr-logo-position-hint">
                 {LOGO_POSITION_OPTIONS.map((position) => (
                   <button
                     className="logo-position-option"
                     type="button"
                     key={position.id}
                     aria-pressed={settings.logoPosition === position.id}
+                    title={position.description}
                     disabled={!settings.logoEnabled}
                     onClick={() => onChange('logoPosition', position.id)}
                   >
@@ -563,6 +564,7 @@ function QrSettings({ settings, onChange, onThemeSelect, onLogoUpload, onLogoRem
                   </button>
                 ))}
               </div>
+              <small className="field-hint" id="qr-logo-position-hint">Smart finds a balanced open area away from protected QR patterns.</small>
             </div>
             <label className="logo-size-control" htmlFor="qr-logo-padding">
               <span>Backing padding</span>
