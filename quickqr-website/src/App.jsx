@@ -10,9 +10,6 @@ import {
   writeQrHistory,
 } from './qrHistory.js';
 import {
-  applyLogoToPng,
-  applyLogoToSvg,
-  createLogoGeometry,
   DEFAULT_LOGO_PADDING_PERCENT,
   DEFAULT_LOGO_POSITION,
   DEFAULT_LOGO_SIZE_PERCENT,
@@ -29,19 +26,15 @@ import {
   applyManualQrColor,
   applyQrColorTheme,
   getQrColorTheme,
-  hasScannableQrContrast,
   QR_COLOR_THEMES,
 } from './qrThemes.js';
 import {
-  createQrMatrix,
-  createQrRenderPlan,
-  getQrErrorCorrectionLevel,
   MAX_QR_QUIET_ZONE_MODULES,
   MIN_QR_QUIET_ZONE_MODULES,
   QR_STYLE_OPTIONS,
-  renderQrPlanToCanvas,
-  renderQrPlanToSvg,
 } from './qrRenderer.js';
+import { generateQrAssets } from './qrAssets.js';
+import BulkGenerator from './BulkGenerator.jsx';
 import './App.css';
 
 const QR_TYPES = [
@@ -788,34 +781,20 @@ function App() {
     const content = buildQrContent(type, values);
     const timer = window.setTimeout(async () => {
       if (!active) return;
-      if (!hasScannableQrContrast(settings.foreground, settings.background)) {
-        setGenerationError('Choose colors with at least 3:1 contrast to continue. Scan results vary by device and lighting.');
-        setGenerating(false);
-        if (explicitGeneration) explicitGenerationRef.current = null;
-        return;
-      }
       setGenerating(true);
       try {
-        const logoEnabled = settings.logoEnabled && Boolean(settings.logoDataUrl);
-        const errorCorrectionLevel = getQrErrorCorrectionLevel(settings.logoEnabled, logoEnabled);
-        const matrix = createQrMatrix(content, errorCorrectionLevel);
-        const renderPlan = createQrRenderPlan(matrix, {
-          size: settings.size,
-          margin: settings.quietZone,
-          style: settings.qrStyle,
-        });
-        const logoGeometry = logoEnabled ? createLogoGeometry(renderPlan, settings) : null;
-        const dataUrl = renderQrPlanToCanvas(
-          renderPlan,
-          settings.foreground,
-          settings.background,
-          { transparentBackground: settings.transparentBackground },
-        ).toDataURL('image/png');
-        const previewDataUrl = logoEnabled
-          ? await applyLogoToPng(dataUrl, settings.logoDataUrl, logoGeometry)
-          : dataUrl;
+        const assets = await generateQrAssets(content, settings);
         if (active) {
-          setQr(previewDataUrl);
+          setQr(assets.pngDataUrl);
+          if (assets.svgError) setSvgError(assets.svgError);
+          else {
+            try {
+              const svgBlob = new Blob([assets.svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+              setSvgUrl(URL.createObjectURL(svgBlob));
+            } catch {
+              setSvgError('The SVG version could not be created. You can still download the PNG.');
+            }
+          }
           if (explicitGeneration) {
             if (type !== 'wifi') {
               try {
@@ -840,26 +819,13 @@ function App() {
             explicitGenerationRef.current = null;
           }
         }
-        try {
-          const plainSvg = renderQrPlanToSvg(
-            renderPlan,
-            settings.foreground,
-            settings.background,
-            { transparentBackground: settings.transparentBackground },
-          );
-          const svgMarkup = logoEnabled
-            ? applyLogoToSvg(plainSvg, settings.logoDataUrl, logoGeometry)
-            : plainSvg;
-          if (active) {
-            const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
-            setSvgUrl(URL.createObjectURL(svgBlob));
-          }
-        } catch {
-          if (active) setSvgError('The SVG version could not be created. You can still download the PNG.');
-        }
       } catch (error) {
         if (active) {
-          setGenerationError(getQrGenerationErrorMessage(error));
+          setGenerationError(
+            error instanceof Error && error.message.startsWith('Choose colors with at least 3:1 contrast')
+              ? error.message
+              : getQrGenerationErrorMessage(error),
+          );
           if (explicitGeneration) explicitGenerationRef.current = null;
         }
       } finally {
@@ -1021,6 +987,7 @@ function App() {
               onClear={handleClear}
             />
           </section>
+          <BulkGenerator settings={settings} />
           <HistoryCard
             entries={history}
             error={historyStorageError}
